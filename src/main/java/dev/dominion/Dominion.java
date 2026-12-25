@@ -1,6 +1,8 @@
 package dev.dominion;
 
 import java.util.*;
+import net.fabricmc.fabric.api.networking.v1.PlayerLookup;
+import net.minecraft.world.InteractionHand;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -31,13 +33,15 @@ public class Dominion implements ModInitializer {
     private static final Map<UUID, UUID> THRALLS = new HashMap<>();
 
     private static final Map<UUID, int[]> READY = new HashMap<>();   // next usable tick
-    private static final Map<UUID, Integer> CONTRACT = new HashMap<>(); // end tick
+    private record Mark(LivingEntity target, int ends) {}
+    private static final Map<UUID, Mark> MARKS = new HashMap<>(); // owner -> sacrifice
     private record Bound(Mob mob, int until) {}
     private static final List<Bound> BOUND = new ArrayList<>();
 
     @Override
     public void onInitialize() {
         PayloadTypeRegistry.serverboundPlay().register(AbilityPayload.TYPE, AbilityPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(AnimPayload.TYPE, AnimPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(AbilityPayload.TYPE,
                 (payload, context) -> use(context.player(), payload.ability()));
 
@@ -50,15 +54,13 @@ public class Dominion implements ModInitializer {
             if (source.is(DamageTypeTags.BYPASSES_INVULNERABILITY)) return true;
             Entity attacker = source.getEntity();
             if (attacker != null && p.getUUID().equals(THRALLS.get(attacker.getUUID()))) return false;
-            ServerLevel world = p.level();
-            if (CONTRACT.getOrDefault(p.getUUID(), 0) <= world.getServer().getTickCount()) return true;
-            for (Map.Entry<UUID, UUID> e : THRALLS.entrySet()) {
-                if (!e.getValue().equals(p.getUUID())) continue;
-                if (world.getEntity(e.getKey()) instanceof Mob m && m.isAlive() && m.distanceTo(p) < 32) {
-                    glow(m, 40);
-                    Chains.spawn(world, chest(p), chest(m), 10);
-                    m.hurtServer(world, world.damageSources().magic(), amount);
-                    return false;
+            // Any hit breaks the sacrifice contract
+            if (amount > 0) {
+                Mark mark = MARKS.remove(p.getUUID());
+                if (mark != null) {
+                    unmark(mark.target());
+                    animate(p, AnimPayload.BROKEN);
+                    p.sendSystemMessage(Component.literal("You were hit. The contract is broken."));
                 }
             }
             return true;
@@ -72,6 +74,7 @@ public class Dominion implements ModInitializer {
                 b.mob().getNavigation().stop();
                 b.mob().setDeltaMovement(0, Math.min(0, b.mob().getDeltaMovement().y), 0);
             }
+            if (!MARKS.isEmpty()) tickMarks(server);
             if (!THRALLS.isEmpty()) commandThralls(server);
             if (now % 40 == 0) server.getPlayerList().getPlayers().forEach(Dominion::checkUnlocks);
         });
@@ -81,7 +84,8 @@ public class Dominion implements ModInitializer {
             THRALLS.clear();
             BOUND.clear();
             READY.clear();
-            CONTRACT.clear();
+            MARKS.values().forEach(m -> unmark(m.target()));
+            MARKS.clear();
         });
     }
 
@@ -111,11 +115,9 @@ public class Dominion implements ModInitializer {
         }
         ServerLevel world = p.level();
         boolean used = switch (a) {
-            case FORCE -> strike(p, world, a, 40);
-            case CRUSH -> strike(p, world, a, 30);
             case BIND -> bind(p, world, a);
             case DOMINATE -> dominate(p, world);
-            case CONTRACT -> contract(p, world);
+            case SACRIFICE -> sacrifice(p, world);
         };
         if (used) ready[index] = now + a.cooldown; // a miss costs nothing
     }
@@ -142,28 +144,13 @@ public class Dominion implements ModInitializer {
         return hit == null ? null : (LivingEntity) hit.getEntity();
     }
 
-    private static boolean strike(ServerPlayer p, ServerLevel world, Ability a, double range) {
-        LivingEntity t = aim(p, range);
-        if (t == null) return false;
-        glow(t, 40);
-        boolean crush = a == Ability.CRUSH;
-        world.sendParticles(crush ? ParticleTypes.EXPLOSION_EMITTER : ParticleTypes.EXPLOSION,
-                t.getX(), t.getY() + 1, t.getZ(), 1, 0, 0, 0, 0);
-        world.sendParticles(ParticleTypes.CRIT, t.getX(), t.getY() + 1, t.getZ(), 30, 0.4, 0.6, 0.4, 0.3);
-        sound(world, t, SoundEvents.LIGHTNING_BOLT_THUNDER, crush ? 0.6f : 1.6f);
-        t.hurtServer(world, world.damageSources().playerAttack(p), a.damage);
-        Vec3 push = p.getLookAngle().scale(crush ? 0.5 : 2);
-        t.push(push.x, crush ? -1 : 0.5, push.z);
-        return true;
-    }
-
     private static boolean bind(ServerPlayer p, ServerLevel world, Ability a) {
         List<Mob> mobs = world.getEntitiesOfClass(Mob.class, p.getBoundingBox().inflate(10),
                 m -> m.isAlive() && !p.getUUID().equals(THRALLS.get(m.getUUID())));
         int count = 0;
         for (Mob m : mobs) {
             if (count == 8) break; // cap to prevent lag
-            if (m.getMaxHealth() > 100) continue;
+            if (m.getMaxHealth() > 100) continue; // bosses break free
             count++;
             glow(m, 100);
             for (int i = 0; i < 3; i++) {
@@ -173,12 +160,18 @@ public class Dominion implements ModInitializer {
             m.hurtServer(world, world.damageSources().playerAttack(p), a.damage);
             BOUND.add(new Bound(m, world.getServer().getTickCount() + 100));
         }
+        if (count > 0) animate(p, AnimPayload.BIND);
         if (count > 0) sound(world, p, SoundEvents.ANVIL_LAND, 1.5f);
         return count > 0;
     }
 
     private static boolean dominate(ServerPlayer p, ServerLevel world) {
-        if (!(aim(p, 16) instanceof Mob m) || m.getMaxHealth() > 100) return false;
+        if (!(aim(p, 16) instanceof Mob m)) return false;
+        if (m.getHealth() >= p.getHealth()) {
+            p.sendSystemMessage(Component.literal("Too strong: its health must be lower than yours."));
+            return false;
+        }
+        animate(p, AnimPayload.DOMINATE);
         THRALLS.put(m.getUUID(), p.getUUID());
         BOUND.removeIf(b -> b.mob() == m);
         m.setTarget(null);
@@ -191,20 +184,89 @@ public class Dominion implements ModInitializer {
         return true;
     }
 
-    private static boolean contract(ServerPlayer p, ServerLevel world) {
-        List<Mob> near = world.getEntitiesOfClass(Mob.class, p.getBoundingBox().inflate(32),
-                m -> m.isAlive() && p.getUUID().equals(THRALLS.get(m.getUUID())));
-        if (near.isEmpty()) {
-            p.sendSystemMessage(Component.literal("Dominate a mob first."));
+    private static boolean sacrifice(ServerPlayer p, ServerLevel world) {
+        if (MARKS.containsKey(p.getUUID())) return false;
+        LivingEntity t = aim(p, 24);
+        if (!(t instanceof Mob)) return false;
+        if (minion(p, world, t) == null) {
+            p.sendSystemMessage(Component.literal("You need a minion nearby to pay the price."));
             return false;
         }
-        near.forEach(m -> {
-            glow(m, 600);
-            Chains.spawn(world, chest(p), chest(m), 30);
-        });
-        CONTRACT.put(p.getUUID(), world.getServer().getTickCount() + 600);
+        MARKS.put(p.getUUID(), new Mark(t, world.getServer().getTickCount() + 300));
+        command(world, "team add dom_red");
+        command(world, "team modify dom_red color red");
+        command(world, "team join dom_red " + t.getStringUUID());
+        glow(t, 300);
+        Chains.spawnRed(world, p.position().add(0, 1.1, 0), chest(t), 30);
         sound(world, p, SoundEvents.ANVIL_LAND, 0.5f);
+        animate(p, AnimPayload.SACRIFICE);
         return true;
+    }
+
+    private static Mob minion(ServerPlayer p, ServerLevel world, LivingEntity exclude) {
+        for (Map.Entry<UUID, UUID> e : THRALLS.entrySet()) {
+            if (e.getValue().equals(p.getUUID()) && world.getEntity(e.getKey()) instanceof Mob m
+                    && m != exclude && m.isAlive() && m.distanceTo(p) < 48) return m;
+        }
+        return null;
+    }
+
+    private static void tickMarks(MinecraftServer server) {
+        int now = server.getTickCount();
+        MARKS.entrySet().removeIf(entry -> {
+            Mark mark = entry.getValue();
+            ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
+            LivingEntity t = mark.target();
+            if (p == null || !t.isAlive() || t.level() != p.level()) {
+                unmark(t);
+                return true;
+            }
+            ServerLevel world = p.level();
+            int left = mark.ends() - now;
+            if (left > 0) {
+                if (left % 20 == 0) {
+                    command(world, "title " + p.getScoreboardName()
+                            + " actionbar {text:\"Sacrifice: " + left / 20 + "s\",color:\"red\"}");
+                }
+                return false;
+            }
+            Mob price = minion(p, world, t);
+            unmark(t);
+            if (price == null) {
+                p.sendSystemMessage(Component.literal("No minion left. The contract failed."));
+                return true;
+            }
+            animate(p, AnimPayload.EXECUTE);
+            Chains.spawnRed(world, p.position().add(0, 1.1, 0), chest(price), 20);
+            for (LivingEntity dead : List.of(t, price)) {
+                world.sendParticles(ParticleTypes.CRIT, dead.getX(), dead.getY() + 1, dead.getZ(), 40, 0.4, 0.6, 0.4, 0.4);
+                sound(world, dead, SoundEvents.LIGHTNING_BOLT_THUNDER, 1.4f);
+                dead.kill(world);
+            }
+            THRALLS.remove(price.getUUID());
+            return true;
+        });
+    }
+
+    private static void unmark(LivingEntity t) {
+        if (!(t.level() instanceof ServerLevel world)) return;
+        t.removeEffect(MobEffects.GLOWING);
+        command(world, "team leave " + t.getStringUUID());
+    }
+
+    private static void command(ServerLevel world, String command) {
+        MinecraftServer server = world.getServer();
+        server.getCommands().performPrefixedCommand(
+                server.createCommandSourceStack().withLevel(world).withSuppressedOutput(), command);
+    }
+
+    private static void animate(ServerPlayer p, int animation) {
+        AnimPayload payload = new AnimPayload(p.getId(), animation);
+        ServerPlayNetworking.send(p, payload);
+        PlayerLookup.tracking(p).forEach(other -> {
+            if (other != p) ServerPlayNetworking.send(other, payload);
+        });
+        p.swing(InteractionHand.MAIN_HAND, true); // visible in first person too
     }
 
     private static void commandThralls(MinecraftServer server) {

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "dominion",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "name": "Dominion",
   "description": "Control-devil style powers.",
   "environment": "*",
@@ -18,5 +18,8 @@
     "minecraft": "~26.2",
     "java": ">=25",
     "fabric-api": "*"
-  }
+  },
+  "mixins": [
+    "dominion.mixins.json"
+  ]
 }

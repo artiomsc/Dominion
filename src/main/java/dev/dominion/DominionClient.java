@@ -11,6 +11,8 @@ import net.minecraft.resources.Identifier;
 public class DominionClient implements ClientModInitializer {
     @Override
     public void onInitializeClient() {
+        ClientPlayNetworking.registerGlobalReceiver(AnimPayload.TYPE,
+                (payload, context) -> Animations.start(payload.entity(), payload.animation()));
         KeyMapping.Category category = KeyMapping.Category.register(
                 Identifier.fromNamespaceAndPath("dominion", "powers"));
         Ability[] all = Ability.values();
